@@ -9,10 +9,6 @@ env:
   BASE_DEFCONFIG: arch/arm64/configs/msm8953-perf_defconfig
   XIAOMI_CFG: arch/arm64/configs/xiaomi/xiaomi.config
   DEVICE_CFG: arch/arm64/configs/xiaomi/daisy.config
-  # Kosongkan dulu untuk Tahap 0 (baseline build).
-  # Isi URL repo AnyKernel3 khusus daisy (is_slot_device=1) saat siap flashing.
-  AK3_REPO: ""
-  AK3_BRANCH: daisy
 
 jobs:
   build:
@@ -21,7 +17,7 @@ jobs:
       - name: Checkout source kernel
         uses: actions/checkout@v4
         with:
-          depth: 1
+          fetch-depth: 1
 
       - name: Install toolchain dan dependensi
         run: |
@@ -31,7 +27,7 @@ jobs:
             libelf-dev libncurses-dev libssl-dev python3 zip \
             clang lld llvm gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
-      - name: Generate config (gabung fragment daisy) dan cek opsi memori
+      - name: Generate config (gabung fragment daisy) dan cek opsi
         shell: bash
         run: |
           set -eo pipefail
@@ -46,12 +42,39 @@ jobs:
           bash scripts/kconfig/merge_config.sh -m -O "$PWD/out" \
             "$BASE_DEFCONFIG" "$XIAOMI_CFG" "$DEVICE_CFG"
           make O=out ARCH=arm64 olddefconfig
-          echo "### Status Opsi Memori di out/.config" >> "$GITHUB_STEP_SUMMARY"
-          echo "Total baris config: $(wc -l < out/.config)" >> "$GITHUB_STEP_SUMMARY"
-          echo '```text' >> "$GITHUB_STEP_SUMMARY"
-          (grep -E "CONFIG_(ZRAM|ZSMALLOC|CRYPTO_ZSTD|ZSTD_COMPRESS|ZSTD_DECOMPRESS|MEMCG|MEMCG_SWAP|VM_EVENT_COUNTERS|PSI|PSI_DEFAULT_DISABLED|ANDROID_LOW_MEMORY_KILLER)=" out/.config || true) >> "$GITHUB_STEP_SUMMARY"
-          (grep -E "PSI_DEFAULT_DISABLED|ANDROID_LOW_MEMORY_KILLER" out/.config | grep "is not set" || true) >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          {
+            echo "### Status Opsi Memori di out/.config"
+            echo "Total baris config: $(wc -l < out/.config)"
+            echo '```text'
+            (grep -E "CONFIG_(ZRAM|ZRAM_DEF_COMP_ZSTD|ZSMALLOC|CRYPTO_ZSTD|ZSTD_COMPRESS|ZSTD_DECOMPRESS|MEMCG|MEMCG_SWAP|VM_EVENT_COUNTERS|PSI|PSI_DEFAULT_DISABLED|ANDROID_LOW_MEMORY_KILLER)(=| is not set)" out/.config || true)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          {
+            echo "### Cek zstd di driver zram"
+            echo '```text'
+            if grep -qni "zstd" drivers/block/zram/zcomp.c drivers/block/zram/Kconfig; then
+              grep -ni "zstd" drivers/block/zram/zcomp.c drivers/block/zram/Kconfig
+            else
+              echo "zstd BELUM ditemukan di zcomp.c/Kconfig"
+              echo "--- isi backends di zcomp.c ---"
+              grep -n -A 15 "backends\[" drivers/block/zram/zcomp.c || true
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          {
+            echo "### Status Opsi Performa & Jaringan (Read-only)"
+            echo '```text'
+            (grep -E "CONFIG_(PREEMPT(_VOLUNTARY|_NONE)?|HZ(_(100|250|300|1000))?|CC_OPTIMIZE_FOR_(PERFORMANCE|SIZE)|TCP_CONG_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ)(=| is not set)" out/.config || true)
+            if [ -f net/ipv4/tcp_bbr.c ]; then
+              echo "net/ipv4/tcp_bbr.c: ADA"
+            else
+              echo "net/ipv4/tcp_bbr.c: TIDAK ADA"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compile kernel
         shell: bash
@@ -80,10 +103,12 @@ jobs:
         shell: bash
         run: |
           if [ -f build.log ]; then
-            echo "### Ringkasan Error (Hemat Token)" >> "$GITHUB_STEP_SUMMARY"
-            echo '```text' >> "$GITHUB_STEP_SUMMARY"
-            (grep -niE -C 2 "error:|fatal error:|undefined reference|syntax error|FAILED:" build.log | tail -n 90 || tail -n 80 build.log) >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            {
+              echo "### Ringkasan Error (Hemat Token)"
+              echo '```text'
+              (grep -niE -C 2 "error:|fatal error:|undefined reference|syntax error|FAILED:" build.log | tail -n 90 || tail -n 80 build.log)
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Upload build.log jika gagal
@@ -93,30 +118,58 @@ jobs:
           name: daisy-build-log-failed
           path: build.log
 
-      - name: Upload Image.gz-dtb (baseline tanpa AnyKernel3)
-        if: success() && env.AK3_REPO == ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: daisy-kernel-image-baseline
-          path: out/arch/arm64/boot/Image.gz-dtb
-
-      - name: Paketkan ke AnyKernel3
-        if: success() && env.AK3_REPO != ''
+      - name: Paketkan ke AnyKernel3 (otomatis untuk daisy)
+        if: success()
         shell: bash
         run: |
           set -eo pipefail
           IMG="out/arch/arm64/boot/Image.gz-dtb"
           test -f "$IMG"
           rm -rf ak3
-          git clone --depth=1 -b "$AK3_BRANCH" "$AK3_REPO" ak3
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          test -f ak3/tools/ak3-core.sh
+          {
+            echo "### AnyKernel3 Ramdisk Mod Script"
+            echo "### AnyKernel setup"
+            echo "properties() { '"
+            echo "kernel.string=Daisy Memory Kernel"
+            echo "do.devicecheck=1"
+            echo "do.modules=0"
+            echo "do.systemless=0"
+            echo "do.cleanup=1"
+            echo "do.cleanuponabort=0"
+            echo "device.name1=daisy"
+            echo "device.name2=daisy_sprout"
+            echo "device.name3="
+            echo "device.name4="
+            echo "device.name5="
+            echo "supported.versions="
+            echo "supported.patchlevels="
+            echo "supported.vendorpatchlevels="
+            echo "'; }"
+            echo ""
+            echo "block=boot;"
+            echo "is_slot_device=1;"
+            echo "ramdisk_compression=auto;"
+            echo "patch_vbmeta_flag=auto;"
+            echo ""
+            echo "### AnyKernel methods (DO NOT CHANGE)"
+            echo ". tools/ak3-core.sh;"
+            echo ""
+            echo "### AnyKernel install (kernel-only, ramdisk tetap utuh)"
+            echo "split_boot;"
+            echo "flash_boot;"
+          } > ak3/anykernel.sh
+          chmod 755 ak3/anykernel.sh
           cp "$IMG" ak3/
           cd ak3
           ZIPNAME="daisy-mem-kernel-$(date +%Y%m%d-%H%M).zip"
           zip -r9 "../$ZIPNAME" . -x ".git*" "README.md" "*placeholder"
+          ls -lh "../$ZIPNAME"
           echo "ZIPNAME=$ZIPNAME" >> "$GITHUB_ENV"
 
       - name: Upload AnyKernel3 ZIP
-        if: success() && env.AK3_REPO != ''
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: daisy-anykernel3
