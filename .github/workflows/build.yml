@@ -6,10 +6,12 @@ on:
 env:
   ARCH: arm64
   SUBARCH: arm64
-  # Sesuaikan dengan nama file di arch/arm64/configs/ pada repo fork kamu
-  DEFCONFIG: daisy_defconfig
-  # Wajib arahkan ke repo AnyKernel3 khusus daisy (A/B slot_device=1)
-  AK3_REPO: https://github.com/USERNAME/AnyKernel3.git
+  BASE_DEFCONFIG: arch/arm64/configs/msm8953-perf_defconfig
+  XIAOMI_CFG: arch/arm64/configs/xiaomi/xiaomi.config
+  DEVICE_CFG: arch/arm64/configs/xiaomi/daisy.config
+  # Kosongkan dulu untuk Tahap 0 (baseline build).
+  # Isi URL repo AnyKernel3 khusus daisy (is_slot_device=1) saat siap flashing.
+  AK3_REPO: ""
   AK3_BRANCH: daisy
 
 jobs:
@@ -29,13 +31,23 @@ jobs:
             libelf-dev libncurses-dev libssl-dev python3 zip \
             clang lld llvm gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
-      - name: Generate config dan cek opsi memori
+      - name: Generate config (gabung fragment daisy) dan cek opsi memori
         shell: bash
         run: |
           set -eo pipefail
+          for f in "$BASE_DEFCONFIG" "$XIAOMI_CFG" "$DEVICE_CFG"; do
+            if [ ! -f "$f" ]; then
+              echo "File config tidak ditemukan: $f"
+              find arch/arm64/configs -maxdepth 3 | sort
+              exit 1
+            fi
+          done
           rm -rf out && mkdir -p out
-          make O=out ARCH=arm64 "$DEFCONFIG"
+          bash scripts/kconfig/merge_config.sh -m -O "$PWD/out" \
+            "$BASE_DEFCONFIG" "$XIAOMI_CFG" "$DEVICE_CFG"
+          make O=out ARCH=arm64 olddefconfig
           echo "### Status Opsi Memori di out/.config" >> "$GITHUB_STEP_SUMMARY"
+          echo "Total baris config: $(wc -l < out/.config)" >> "$GITHUB_STEP_SUMMARY"
           echo '```text' >> "$GITHUB_STEP_SUMMARY"
           (grep -E "CONFIG_(ZRAM|ZSMALLOC|CRYPTO_ZSTD|ZSTD_COMPRESS|ZSTD_DECOMPRESS|MEMCG|MEMCG_SWAP|VM_EVENT_COUNTERS|PSI|PSI_DEFAULT_DISABLED|ANDROID_LOW_MEMORY_KILLER)=" out/.config || true) >> "$GITHUB_STEP_SUMMARY"
           (grep -E "PSI_DEFAULT_DISABLED|ANDROID_LOW_MEMORY_KILLER" out/.config | grep "is not set" || true) >> "$GITHUB_STEP_SUMMARY"
@@ -60,6 +72,9 @@ jobs:
             STRIP=llvm-strip \
             2>&1 | tee build.log
 
+      - name: Cek hasil kompilasi
+        run: ls -lh out/arch/arm64/boot/
+
       - name: Ringkas error log (siap salin hemat token)
         if: failure()
         shell: bash
@@ -78,7 +93,15 @@ jobs:
           name: daisy-build-log-failed
           path: build.log
 
+      - name: Upload Image.gz-dtb (baseline tanpa AnyKernel3)
+        if: success() && env.AK3_REPO == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: daisy-kernel-image-baseline
+          path: out/arch/arm64/boot/Image.gz-dtb
+
       - name: Paketkan ke AnyKernel3
+        if: success() && env.AK3_REPO != ''
         shell: bash
         run: |
           set -eo pipefail
@@ -93,6 +116,7 @@ jobs:
           echo "ZIPNAME=$ZIPNAME" >> "$GITHUB_ENV"
 
       - name: Upload AnyKernel3 ZIP
+        if: success() && env.AK3_REPO != ''
         uses: actions/upload-artifact@v4
         with:
           name: daisy-anykernel3
