@@ -1,176 +1,76 @@
-name: Build Kernel Daisy (Memory Focus)
+name: Build kernel (KernelSU-Next)
 
 on:
   workflow_dispatch:
-
-env:
-  ARCH: arm64
-  SUBARCH: arm64
-  BASE_DEFCONFIG: arch/arm64/configs/msm8953-perf_defconfig
-  XIAOMI_CFG: arch/arm64/configs/xiaomi/xiaomi.config
-  DEVICE_CFG: arch/arm64/configs/xiaomi/daisy.config
+    inputs:
+      device:
+        description: "Device (nama fragment di arch/arm64/configs/xiaomi/)"
+        required: true
+        default: daisy
+        type: choice
+        options: [daisy, mido, sakura, tissot, vince, ysl]
+  push:
+    paths-ignore: ["**.md"]
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
+    env:
+      DEVICE: ${{ github.event.inputs.device || 'daisy' }}
+      KSUN_REF: e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a
     steps:
-      - name: Checkout source kernel
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
+          submodules: recursive
           fetch-depth: 1
 
-      - name: Install toolchain dan dependensi
+      - name: Install toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential cpio curl flex git kmod \
-            libelf-dev libncurses-dev libssl-dev python3 zip \
-            clang lld llvm gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+            clang lld llvm \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi \
+            bc bison flex libssl-dev libelf-dev make python3 cpio xz-utils ccache
 
-      - name: Generate config (gabung fragment daisy) dan cek opsi
-        shell: bash
+      - name: Ensure KernelSU-Next (legacy) is present
         run: |
-          set -eo pipefail
-          for f in "$BASE_DEFCONFIG" "$XIAOMI_CFG" "$DEVICE_CFG"; do
-            if [ ! -f "$f" ]; then
-              echo "File config tidak ditemukan: $f"
-              find arch/arm64/configs -maxdepth 3 | sort
-              exit 1
-            fi
-          done
-          rm -rf out && mkdir -p out
-          bash scripts/kconfig/merge_config.sh -m -O "$PWD/out" \
-            "$BASE_DEFCONFIG" "$XIAOMI_CFG" "$DEVICE_CFG"
-          make O=out ARCH=arm64 olddefconfig
+          if [ ! -f KernelSU-Next/kernel/Kbuild ]; then
+            git clone -b legacy https://github.com/KernelSU-Next/KernelSU-Next
+            git -C KernelSU-Next checkout "$KSUN_REF"
+          fi
+          test -L drivers/kernelsu || { echo "drivers/kernelsu symlink hilang: patch belum ter-apply"; exit 1; }
 
-          {
-            echo "### Status Opsi Memori di out/.config"
-            echo "Total baris config: $(wc -l < out/.config)"
-            echo '```text'
-            (grep -E "CONFIG_(ZRAM|ZRAM_DEF_COMP_ZSTD|ZSMALLOC|CRYPTO_ZSTD|ZSTD_COMPRESS|ZSTD_DECOMPRESS|MEMCG|MEMCG_SWAP|VM_EVENT_COUNTERS|PSI|PSI_DEFAULT_DISABLED|ANDROID_LOW_MEMORY_KILLER)(=| is not set)" out/.config || true)
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          {
-            echo "### Cek zstd di driver zram"
-            echo '```text'
-            if grep -qni "zstd" drivers/block/zram/zcomp.c drivers/block/zram/Kconfig; then
-              grep -ni "zstd" drivers/block/zram/zcomp.c drivers/block/zram/Kconfig
-            else
-              echo "zstd BELUM ditemukan di zcomp.c/Kconfig"
-              echo "--- isi backends di zcomp.c ---"
-              grep -n -A 15 "backends\[" drivers/block/zram/zcomp.c || true
-            fi
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          {
-            echo "### Status Opsi Performa & Jaringan (Read-only)"
-            echo '```text'
-            (grep -E "CONFIG_(PREEMPT(_VOLUNTARY|_NONE)?|HZ(_(100|250|300|1000))?|CC_OPTIMIZE_FOR_(PERFORMANCE|SIZE)|TCP_CONG_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ)(=| is not set)" out/.config || true)
-            if [ -f net/ipv4/tcp_bbr.c ]; then
-              echo "net/ipv4/tcp_bbr.c: ADA"
-            else
-              echo "net/ipv4/tcp_bbr.c: TIDAK ADA"
-            fi
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Compile kernel
-        shell: bash
+      - name: Configure
         run: |
-          set -eo pipefail
-          export PATH="/usr/bin:$PATH"
+          export ARCH=arm64
+          make O=out msm8953-perf_defconfig
+          scripts/kconfig/merge_config.sh -m -O out out/.config \
+            arch/arm64/configs/xiaomi/xiaomi.config \
+            arch/arm64/configs/xiaomi/${DEVICE}.config
+          make O=out olddefconfig
+          grep -E "CONFIG_KSU(_MANUAL_HOOK)?=" out/.config
+
+      - name: Build
+        run: |
+          export ARCH=arm64 KBUILD_BUILD_USER=ci KBUILD_BUILD_HOST=github
           make -j"$(nproc)" O=out \
-            ARCH=arm64 \
             CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            LD=ld.lld \
-            AR=llvm-ar \
-            NM=llvm-nm \
-            OBJCOPY=llvm-objcopy \
-            OBJDUMP=llvm-objdump \
-            STRIP=llvm-strip \
-            2>&1 | tee build.log
+            Image.gz-dtb 2>&1 | tee build.log
 
-      - name: Cek hasil kompilasi
-        run: ls -lh out/arch/arm64/boot/
-
-      - name: Ringkas error log (siap salin hemat token)
-        if: failure()
-        shell: bash
+      - name: Collect output
         run: |
-          if [ -f build.log ]; then
-            {
-              echo "### Ringkasan Error (Hemat Token)"
-              echo '```text'
-              (grep -niE -C 2 "error:|fatal error:|undefined reference|syntax error|FAILED:" build.log | tail -n 90 || tail -n 80 build.log)
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+          mkdir -p dist
+          cp out/arch/arm64/boot/Image.gz-dtb dist/
+          cp out/.config dist/config-${DEVICE}
 
-      - name: Upload build.log jika gagal
-        if: failure()
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: daisy-build-log-failed
-          path: build.log
-
-      - name: Paketkan ke AnyKernel3 (otomatis untuk daisy)
-        if: success()
-        shell: bash
-        run: |
-          set -eo pipefail
-          IMG="out/arch/arm64/boot/Image.gz-dtb"
-          test -f "$IMG"
-          rm -rf ak3
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
-          test -f ak3/tools/ak3-core.sh
-          {
-            echo "### AnyKernel3 Ramdisk Mod Script"
-            echo "### AnyKernel setup"
-            echo "properties() { '"
-            echo "kernel.string=Daisy Memory Kernel"
-            echo "do.devicecheck=1"
-            echo "do.modules=0"
-            echo "do.systemless=0"
-            echo "do.cleanup=1"
-            echo "do.cleanuponabort=0"
-            echo "device.name1=daisy"
-            echo "device.name2=daisy_sprout"
-            echo "device.name3="
-            echo "device.name4="
-            echo "device.name5="
-            echo "supported.versions="
-            echo "supported.patchlevels="
-            echo "supported.vendorpatchlevels="
-            echo "'; }"
-            echo ""
-            echo "block=boot;"
-            echo "is_slot_device=1;"
-            echo "ramdisk_compression=auto;"
-            echo "patch_vbmeta_flag=auto;"
-            echo ""
-            echo "### AnyKernel methods (DO NOT CHANGE)"
-            echo ". tools/ak3-core.sh;"
-            echo ""
-            echo "### AnyKernel install (kernel-only, ramdisk tetap utuh)"
-            echo "split_boot;"
-            echo "flash_boot;"
-          } > ak3/anykernel.sh
-          chmod 755 ak3/anykernel.sh
-          cp "$IMG" ak3/
-          cd ak3
-          ZIPNAME="daisy-mem-kernel-$(date +%Y%m%d-%H%M).zip"
-          zip -r9 "../$ZIPNAME" . -x ".git*" "README.md" "*placeholder"
-          ls -lh "../$ZIPNAME"
-          echo "ZIPNAME=$ZIPNAME" >> "$GITHUB_ENV"
-
-      - name: Upload AnyKernel3 ZIP
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: daisy-anykernel3
-          path: ${{ env.ZIPNAME }}
+          name: kernel-${{ env.DEVICE }}
+          path: |
+            dist/
+            build.log
