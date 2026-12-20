@@ -39,7 +39,17 @@ jobs:
             git clone -b legacy https://github.com/KernelSU-Next/KernelSU-Next
             git -C KernelSU-Next checkout "$KSUN_REF"
           fi
-          test -L drivers/kernelsu || { echo "drivers/kernelsu symlink hilang: patch belum ter-apply"; exit 1; }
+
+      - name: Apply KernelSU-Next patch (if not applied yet)
+        run: |
+          if [ ! -L drivers/kernelsu ]; then
+            PATCH=ksu-next-4.9-manual-hooks.patch
+            test -f "$PATCH" || { echo "File $PATCH tidak ada di root repo. Upload dulu ke repo."; exit 1; }
+            git apply --check "$PATCH"
+            git apply "$PATCH"
+            echo "Patch applied."
+          fi
+          test -L drivers/kernelsu
 
       - name: Configure
         run: |
