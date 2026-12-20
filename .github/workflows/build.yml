@@ -51,6 +51,23 @@ jobs:
           fi
           test -L drivers/kernelsu
 
+      # Kbuild KernelSU-Next mengubah source kernel (path_umount, seccomp.h, selinux)
+      # saat drivers/ diproses, padahal fs/ dan kernel/ sudah ter-compile. Jalankan
+      # dulu di build sementara supaya semua backport sudah ada sebelum build asli.
+      - name: Pre-apply KernelSU-Next kernel backports
+        run: |
+          export ARCH=arm64
+          make O=out_pre msm8953-perf_defconfig
+          make -j"$(nproc)" O=out_pre \
+            CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            drivers/kernelsu/
+          rm -rf out_pre
+          grep -n "^int path_umount" fs/namespace.c
+          grep -n "filter_count" include/linux/seccomp.h
+
       - name: Configure
         run: |
           export ARCH=arm64
@@ -58,11 +75,14 @@ jobs:
           scripts/kconfig/merge_config.sh -m -O out out/.config \
             arch/arm64/configs/xiaomi/xiaomi.config \
             arch/arm64/configs/xiaomi/${DEVICE}.config
+          # tanpa debug info: log jauh lebih kecil dan hilang warning DWARF
+          scripts/config --file out/.config -d DEBUG_INFO
           make O=out olddefconfig
           grep -E "CONFIG_KSU(_MANUAL_HOOK)?=" out/.config
 
       - name: Build
         run: |
+          set -o pipefail
           export ARCH=arm64 KBUILD_BUILD_USER=ci KBUILD_BUILD_HOST=github
           make -j"$(nproc)" O=out \
             CC=clang \
@@ -71,9 +91,18 @@ jobs:
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             Image.gz-dtb 2>&1 | tee build.log
 
+      - name: Show errors
+        if: failure()
+        run: |
+          echo "===== ERROR LINES ====="
+          grep -nE "error:|\*\*\* \[|undefined reference|No rule to make target" build.log | head -60
+          echo "===== LAST 40 LINES ====="
+          tail -40 build.log
+
       - name: Collect output
         run: |
           mkdir -p dist
+          ls -la out/arch/arm64/boot/ || true
           cp out/arch/arm64/boot/Image.gz-dtb dist/
           cp out/.config dist/config-${DEVICE}
 
